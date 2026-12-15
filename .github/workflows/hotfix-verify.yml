@@ -1,0 +1,68 @@
+name: Hotfix verify
+
+# Read-only. Runs the fast gate for a web-only hotfix on a ref of the private source repo, and says whether
+# the change can reach installed apps by OTA or needs a store build (tests/launch/ota-compat.test.mjs).
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag or commit'
+        required: true
+        default: 'main'
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+    secrets:
+      SOURCE_REPO_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hotfix-verify-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IN_REF: ${{ inputs.ref }}
+    steps:
+      - name: Validate input
+        run: |
+          printf '%s' "$IN_REF" | grep -Eq '^[A-Za-z0-9._/-]{1,100}$' || { echo "::error::ref has odd characters"; exit 1; }
+      - name: Checkout source (read-only token)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: FlavioApric/connect-organize-do
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install, lint, typecheck, build, unit tests
+        run: |
+          npm ci
+          npm run lint
+          npx tsc -p tsconfig.app.json --noEmit
+          npm run build
+          npm test
+          node scripts/check-colors.mjs
+      - name: Delivery type (OTA or store build)
+        run: |
+          git fetch --no-tags --depth=1 origin main 2>/dev/null || true
+          BASE=$(git merge-base HEAD origin/main 2>/dev/null || echo HEAD~1)
+          if OTA_COMPAT_BASE="$BASE" node --test tests/launch/ota-compat.test.mjs; then
+            echo "### Web only: reaches installed apps by OTA" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Native change: needs a store build, not OTA" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi

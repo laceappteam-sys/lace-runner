@@ -1,0 +1,30 @@
+name: Check tokens
+
+# Writes nothing. Reports what each production token can do (permission flags only, never the token).
+# Runs in the Environment "production", so it pauses for the owner's approval like the write workflows.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: production
+    env:
+      REPO_WRITE_TOKEN: ${{ secrets.REPO_WRITE_TOKEN }}
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      PROJECT_REF: ${{ vars.SUPABASE_PROJECT_REF }}
+      SOURCE_REPO: FlavioApric/connect-organize-do
+    steps:
+      - name: Report
+        run: |
+          {
+            echo "### Token check"
+            p=$(GH_TOKEN="$REPO_WRITE_TOKEN" gh api "repos/$SOURCE_REPO" --jq '.permissions | "push=\(.push) pull=\(.pull)"' 2>&1 | head -1)
+            echo "- REPO_WRITE_TOKEN on $SOURCE_REPO: $p (needs push=true; merging a PR needs pull-request write)"
+            c=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" "https://api.supabase.com/v1/projects/$PROJECT_REF")
+            echo "- SUPABASE_ACCESS_TOKEN on the project: HTTP $c (needs 200)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,92 @@
+name: Ship web
+
+# Web-only fix: gate, then (after the owner approves the Environment "production") merge the PR on the source repo.
+# The push to main triggers the Cloudflare Pages build (web + OTA). The last job waits for the OTA manifest.
+# Needs Environment secret REPO_WRITE_TOKEN (fine-grained: Pull requests write + Contents write on the source repo).
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 'PR number on the source repo'
+        required: true
+      confirm:
+        description: 'Type YES to ship'
+        required: true
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ship-web
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      branch: ${{ steps.pr.outputs.branch }}
+    env:
+      IN_PR: ${{ inputs.pr }}
+      IN_CONFIRM: ${{ inputs.confirm }}
+      GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+    steps:
+      - name: Validate and read the PR
+        id: pr
+        run: |
+          [ "$IN_CONFIRM" = "YES" ] || { echo "::error::confirm must be YES"; exit 1; }
+          printf '%s' "$IN_PR" | grep -Eq '^[0-9]{1,6}$' || { echo "::error::pr must be a number"; exit 1; }
+          b=$(gh api "repos/FlavioApric/connect-organize-do/pulls/$IN_PR" --jq 'select(.state=="open") | .head.ref')
+          [ -n "$b" ] || { echo "::error::PR $IN_PR is not open"; exit 1; }
+          printf '%s' "$b" | grep -Eq '^[A-Za-z0-9._/-]{1,100}$' || { echo "::error::odd branch name"; exit 1; }
+          echo "branch=$b" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: resolve
+    uses: ./.github/workflows/hotfix-verify.yml
+    with:
+      ref: ${{ needs.resolve.outputs.branch }}
+    secrets:
+      SOURCE_REPO_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+
+  ship:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    outputs:
+      sha: ${{ steps.merge.outputs.sha }}
+    env:
+      IN_PR: ${{ inputs.pr }}
+      GH_TOKEN: ${{ secrets.REPO_WRITE_TOKEN }}
+    steps:
+      - name: Merge the PR
+        id: merge
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN" || { echo "::error::Environment secret REPO_WRITE_TOKEN missing"; exit 1; }
+          gh api -X PUT "repos/FlavioApric/connect-organize-do/pulls/$IN_PR/merge" -f merge_method=merge --silent
+          sha=$(gh api repos/FlavioApric/connect-organize-do/commits/main --jq .sha)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "merged PR $IN_PR, main at ${sha:0:7}" >> "$GITHUB_STEP_SUMMARY"
+
+  ota:
+    needs: ship
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SHA: ${{ needs.ship.outputs.sha }}
+      APP_BASE_URL: ${{ vars.APP_BASE_URL }}
+    steps:
+      - name: Wait for the OTA manifest
+        run: |
+          printf '%s' "$APP_BASE_URL" | grep -Eq '^https://[A-Za-z0-9.-]+$' || { echo "::error::repository variable APP_BASE_URL must be an https origin"; exit 1; }
+          end=$(( $(date +%s) + 40 * 60 ))
+          while :; do
+            if curl -fsS --max-time 20 "$APP_BASE_URL/ota/manifest.json" | grep -q "${SHA:0:7}"; then
+              echo "### OTA manifest reached ${SHA:0:7}" >> "$GITHUB_STEP_SUMMARY"; exit 0
+            fi
+            [ "$(date +%s)" -lt "$end" ] || { echo "::error::manifest did not reach ${SHA:0:7}"; exit 1; }
+            sleep 30
+          done
